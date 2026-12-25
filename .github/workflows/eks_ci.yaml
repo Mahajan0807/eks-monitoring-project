@@ -1,4 +1,3 @@
-
 name: Flask Application CI-CD to AWS ECR
 
 on:
@@ -14,6 +13,7 @@ permissions:
 
 jobs:
 
+  # JOB 1: Run application tests
   test:
     name: Python Unit Testing
     runs-on: ubuntu-latest
@@ -36,6 +36,7 @@ jobs:
         run: |
           python -m pytest -v
 
+  # JOB 2: Build Docker image and push to ECR
   build-and-push:
     name: Build and Push Docker Image
     runs-on: ubuntu-latest
@@ -47,57 +48,52 @@ jobs:
       contents: read
       id-token: write
 
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+
     steps:
-
-
-      - name: Debug GitHub OIDC Token Claims
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const token = await core.getIDToken('sts.amazonaws.com');
-            const payload = JSON.parse(
-              Buffer.from(token.split('.')[1], 'base64url').toString()
-            );
-
-            console.log("OIDC Issuer:", payload.iss);
-            console.log("OIDC Audience:", payload.aud);
-            console.log("OIDC Subject:", payload.sub);
-            console.log("OIDC Repository:", payload.repository);
-            console.log("OIDC Ref:", payload.ref);
       - name: Checkout Source Code
         uses: actions/checkout@v4
 
+      # Authenticate GitHub Actions with AWS using OIDC
       - name: Configure AWS Credentials using OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
 
+      # Verify the assumed IAM role
       - name: Verify AWS Identity
         run: |
           aws sts get-caller-identity
 
+      # Authenticate Docker with Amazon ECR
       - name: Login to Amazon ECR
-        id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
+      # Build the Docker image
       - name: Build Docker Image
         run: |
           docker build \
-            -t ${{ vars.ECR_REPOSITORY }}:${{ github.sha }} .
+            -t $ECR_REPOSITORY:${{ github.sha }} .
 
+      # Tag the image with the ECR registry URL
       - name: Tag Docker Image
         run: |
           docker tag \
-            ${{ vars.ECR_REPOSITORY }}:${{ github.sha }} \
-            ${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}
+            $ECR_REPOSITORY:${{ github.sha }} \
+            $AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$ECR_REPOSITORY:${{ github.sha }}
 
+      # Push the image to ECR
       - name: Push Docker Image to ECR
         run: |
           docker push \
-            ${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}
+            $AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$ECR_REPOSITORY:${{ github.sha }}
 
+      # Display published image
       - name: Display Published Image
         run: |
-          echo "Image successfully published:"
-          echo "${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com/${{ vars.ECR_REPOSITORY }}:${{ github.sha }}"
+          echo "Docker image successfully published:"
+          echo "$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$ECR_REPOSITORY:${{ github.sha }}"
