@@ -2,6 +2,9 @@
 name: Terraform Infrastructure
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -12,6 +15,7 @@ jobs:
   terraform-bootstrap:
     name: Create S3 Backend
     runs-on: ubuntu-latest
+    environment: terraform-approval
 
     defaults:
       run:
@@ -46,4 +50,4 @@ jobs:
         run: terraform plan
 
       - name: Terraform Apply
-        run: terraform apply 
+        run: terraform apply -auto-approve
