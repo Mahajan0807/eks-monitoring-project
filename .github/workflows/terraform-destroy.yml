@@ -1,0 +1,79 @@
+
+name: Terraform Destroy - EKS Infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: 'Type DESTROY to delete infrastructure'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: terraform-infra-state
+  cancel-in-progress: false
+
+jobs:
+  terraform-destroy:
+    name: Destroy AWS Infrastructure
+    runs-on: ubuntu-latest
+
+    if: github.event.inputs.confirmation == 'DESTROY'
+
+    defaults:
+      run:
+        working-directory: infra
+
+    env:
+      AWS_REGION: ap-south-1
+      TF_IN_AUTOMATION: true
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.15.4
+
+      - name: Terraform Initialize
+        run: terraform init -input=false -lock-timeout=5m
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Destroy Plan
+        run: |
+          terraform plan \
+            -destroy \
+            -input=false \
+            -lock-timeout=5m \
+            -out=tf-destroy-plan
+
+      - name: Terraform Destroy
+        run: |
+          terraform apply \
+            -input=false \
+            -lock-timeout=5m \
+            -auto-approve \
+            tf-destroy-plan
+
+      - name: Verify Destroy
+        run: |
+          terraform state list
+          echo "Terraform destroy workflow completed."
+
