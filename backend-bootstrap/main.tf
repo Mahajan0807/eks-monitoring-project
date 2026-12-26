@@ -1,4 +1,3 @@
-
 terraform {
   required_version = ">= 1.5.0"
 
@@ -8,13 +7,7 @@ terraform {
       version = "~> 6.0"
     }
   }
-}
 
-provider "aws" {
-  region = "ap-south-1"
-}
-
-terraform {
   backend "s3" {
     bucket = "eks-monitoring-terraform-state-310139746442"
     key    = "bootstrap/terraform.tfstate"
