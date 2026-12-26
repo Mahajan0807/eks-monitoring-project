@@ -14,6 +14,14 @@ provider "aws" {
   region = "ap-south-1"
 }
 
+terraform {
+  backend "s3" {
+    bucket = "eks-monitoring-terraform-state-310139746442"
+    key    = "bootstrap/terraform.tfstate"
+    region = "ap-south-1"
+  }
+}
+
 resource "aws_s3_bucket" "terraform_state" {
   bucket = "eks-monitoring-terraform-state-310139746442"
 
