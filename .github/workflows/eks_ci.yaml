@@ -1,5 +1,5 @@
 
-name: Flask Application CI-CD to AWS ECR
+name: Flask Application CI-CD to AWS ECR and EKS
 
 on:
   push:
@@ -11,7 +11,10 @@ on:
 
 permissions:
   contents: read
-  id-token: write
+
+concurrency:
+  group: eks-monitoring-app-deployment
+  cancel-in-progress: false
 
 jobs:
 
@@ -38,9 +41,9 @@ jobs:
         run: |
           python -m pytest -v
 
-  # JOB 2: Build and Push Docker Image
-  build-and-push:
-    name: Build and Push Docker Image
+  # JOB 2: Build, Push and Deploy
+  build-and-deploy:
+    name: Build, Push and Deploy to EKS
     runs-on: ubuntu-latest
     needs: test
 
@@ -54,30 +57,17 @@ jobs:
       AWS_REGION: ${{ vars.AWS_REGION }}
       AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
       ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+      EKS_CLUSTER_NAME: eks-monitoring-cluster
+      IMAGE_TAG: ${{ github.sha }}
 
     steps:
 
+      # STEP 1: Checkout
       - name: Checkout Source Code
         uses: actions/checkout@v4
 
-      # STEP 1: Debug OIDC Token Claims
-      - name: Debug OIDC Token Claims
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const token = await core.getIDToken('sts.amazonaws.com');
-            const payload = JSON.parse(
-              Buffer.from(token.split('.')[1], 'base64url').toString()
-            );
-
-            console.log("OIDC Issuer:", payload.iss);
-            console.log("OIDC Audience:", payload.aud);
-            console.log("OIDC Subject:", payload.sub);
-            console.log("OIDC Repository:", payload.repository);
-            console.log("OIDC Ref:", payload.ref);
-
-      # STEP 2: Authenticate with AWS using OIDC
-      - name: Configure AWS Credentials using OIDC
+      # STEP 2: Configure AWS using OIDC
+      - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
@@ -88,31 +78,201 @@ jobs:
         run: |
           aws sts get-caller-identity
 
-      # STEP 4: Login to Amazon ECR
+      # STEP 4: Login to ECR
       - name: Login to Amazon ECR
         uses: aws-actions/amazon-ecr-login@v2
 
-      # STEP 5: Build Docker Image
-      - name: Build Docker Image
+      # STEP 5: Build and Push Docker Image
+      - name: Build and Push Docker Image
+        shell: bash
         run: |
-          docker build \
-            -t $ECR_REPOSITORY:${{ github.sha }} .
+          set -euo pipefail
 
-      # STEP 6: Tag Docker Image
-      - name: Tag Docker Image
-        run: |
-          docker tag \
-            $ECR_REPOSITORY:${{ github.sha }} \
-            $AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$ECR_REPOSITORY:${{ github.sha }}
+          IMAGE_URI="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}:${IMAGE_TAG}"
 
-      # STEP 7: Push Docker Image to ECR
-      - name: Push Docker Image to ECR
-        run: |
-          docker push \
-            $AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$ECR_REPOSITORY:${{ github.sha }}
+          docker build -t "$IMAGE_URI" .
+          docker push "$IMAGE_URI"
 
-      # STEP 8: Display Published Image
-      - name: Display Published Image
+          echo "IMAGE_URI=$IMAGE_URI" >> "$GITHUB_ENV"
+
+          echo "Published image: $IMAGE_URI"
+
+      # STEP 6: Temporarily Allow GitHub Runner IP
+      - name: Temporarily Allow GitHub Runner IP
+        id: allowlist
+        shell: bash
         run: |
-          echo "Docker image successfully published:"
-          echo "$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$ECR_REPOSITORY:${{ github.sha }}"
+          set -euo pipefail
+
+          RUNNER_IP=$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')
+          RUNNER_CIDR="${RUNNER_IP}/32"
+
+          VPC_CONFIG=$(aws eks describe-cluster \
+            --name "$EKS_CLUSTER_NAME" \
+            --region "$AWS_REGION" \
+            --query 'cluster.resourcesVpcConfig' \
+            --output json)
+
+          ORIGINAL_CIDRS=$(jq -c '.publicAccessCidrs' <<< "$VPC_CONFIG")
+          PUBLIC_ACCESS=$(jq -r '.endpointPublicAccess' <<< "$VPC_CONFIG")
+          PRIVATE_ACCESS=$(jq -r '.endpointPrivateAccess' <<< "$VPC_CONFIG")
+
+          # Save original configuration for cleanup
+          echo "original_cidrs=$ORIGINAL_CIDRS" >> "$GITHUB_OUTPUT"
+          echo "public_access=$PUBLIC_ACCESS" >> "$GITHUB_OUTPUT"
+          echo "private_access=$PRIVATE_ACCESS" >> "$GITHUB_OUTPUT"
+
+          # Preserve existing CIDRs and add runner IP
+          UPDATED_CIDRS=$(jq -c --arg cidr "$RUNNER_CIDR" \
+            '. + [$cidr] | unique' <<< "$ORIGINAL_CIDRS")
+
+          jq -n \
+            --argjson public "$PUBLIC_ACCESS" \
+            --argjson private "$PRIVATE_ACCESS" \
+            --argjson cidrs "$UPDATED_CIDRS" \
+            '{
+              endpointPublicAccess: $public,
+              endpointPrivateAccess: $private,
+              publicAccessCidrs: $cidrs
+            }' > vpc-config.json
+
+          echo "Temporarily allowing runner IP: $RUNNER_CIDR"
+
+          UPDATE_ID=$(aws eks update-cluster-config \
+            --name "$EKS_CLUSTER_NAME" \
+            --region "$AWS_REGION" \
+            --resources-vpc-config file://vpc-config.json \
+            --query 'update.id' \
+            --output text)
+
+          # Wait for the EKS configuration update to finish
+          for i in $(seq 1 60); do
+            STATUS=$(aws eks describe-update \
+              --name "$EKS_CLUSTER_NAME" \
+              --update-id "$UPDATE_ID" \
+              --region "$AWS_REGION" \
+              --query 'update.status' \
+              --output text)
+
+            echo "EKS allowlist update status: $STATUS"
+
+            if [ "$STATUS" = "Successful" ]; then
+              break
+            elif [ "$STATUS" = "Failed" ] || [ "$STATUS" = "Cancelled" ]; then
+              echo "EKS allowlist update failed."
+              exit 1
+            fi
+
+            if [ "$i" -eq 60 ]; then
+              echo "Timed out waiting for EKS allowlist update."
+              exit 1
+            fi
+
+            sleep 15
+          done
+
+      # STEP 7: Install kubectl
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: v1.37.4
+
+      # STEP 8: Configure kubeconfig
+      - name: Configure EKS kubeconfig
+        run: |
+          aws eks update-kubeconfig \
+            --region "$AWS_REGION" \
+            --name "$EKS_CLUSTER_NAME"
+
+      # STEP 9: Verify Kubernetes Access
+      - name: Verify EKS Access
+        run: |
+          kubectl get nodes
+          kubectl get pods -A
+
+      # STEP 10: Apply Kubernetes Deployment
+      - name: Deploy Application to EKS
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -f k8s/deployment.yaml
+          test -f k8s/service.yaml
+
+          # Replace image placeholder with current ECR image
+          sed -i "s|REPLACE_WITH_ECR_IMAGE|${IMAGE_URI}|g" \
+            k8s/deployment.yaml
+
+          kubectl apply -f k8s/deployment.yaml
+          kubectl apply -f k8s/service.yaml
+
+      # STEP 11: Verify Deployment Rollout
+      - name: Verify Deployment Rollout
+        run: |
+          kubectl rollout status deployment/eks-monitoring-app \
+            --timeout=180s
+
+          echo "Deployments:"
+          kubectl get deployments
+
+          echo "Pods:"
+          kubectl get pods -o wide
+
+          echo "Services:"
+          kubectl get services
+
+      # STEP 12: Restore Original EKS Public CIDRs
+      - name: Restore Original EKS Public CIDRs
+        if: always() && steps.allowlist.outputs.original_cidrs != ''
+        shell: bash
+        env:
+          ORIGINAL_CIDRS: ${{ steps.allowlist.outputs.original_cidrs }}
+          PUBLIC_ACCESS: ${{ steps.allowlist.outputs.public_access }}
+          PRIVATE_ACCESS: ${{ steps.allowlist.outputs.private_access }}
+        run: |
+          set -euo pipefail
+
+          jq -n \
+            --argjson public "$PUBLIC_ACCESS" \
+            --argjson private "$PRIVATE_ACCESS" \
+            --argjson cidrs "$ORIGINAL_CIDRS" \
+            '{
+              endpointPublicAccess: $public,
+              endpointPrivateAccess: $private,
+              publicAccessCidrs: $cidrs
+            }' > restore-vpc-config.json
+
+          UPDATE_ID=$(aws eks update-cluster-config \
+            --name "$EKS_CLUSTER_NAME" \
+            --region "$AWS_REGION" \
+            --resources-vpc-config file://restore-vpc-config.json \
+            --query 'update.id' \
+            --output text)
+
+          # Wait for restoration to finish
+          for i in $(seq 1 60); do
+            STATUS=$(aws eks describe-update \
+              --name "$EKS_CLUSTER_NAME" \
+              --update-id "$UPDATE_ID" \
+              --region "$AWS_REGION" \
+              --query 'update.status' \
+              --output text)
+
+            echo "EKS restoration status: $STATUS"
+
+            if [ "$STATUS" = "Successful" ]; then
+              break
+            elif [ "$STATUS" = "Failed" ] || [ "$STATUS" = "Cancelled" ]; then
+              echo "EKS CIDR restoration failed."
+              exit 1
+            fi
+
+            if [ "$i" -eq 60 ]; then
+              echo "Timed out waiting for EKS CIDR restoration."
+              exit 1
+            fi
+
+            sleep 15
+          done
+
+          echo "Original EKS public CIDRs restored."

@@ -1,0 +1,52 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: eks-monitoring-app
+  namespace: default
+  labels:
+    app: eks-monitoring-app
+
+spec:
+  replicas: 1
+
+  selector:
+    matchLabels:
+      app: eks-monitoring-app
+
+  template:
+    metadata:
+      labels:
+        app: eks-monitoring-app
+
+    spec:
+      containers:
+        - name: eks-monitoring-app
+          image: REPLACE_WITH_ECR_IMAGE
+          imagePullPolicy: Always
+
+          ports:
+            - name: http
+              containerPort: 5000
+              protocol: TCP
+
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 5000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 5000
+            initialDelaySeconds: 15
+            periodSeconds: 20
