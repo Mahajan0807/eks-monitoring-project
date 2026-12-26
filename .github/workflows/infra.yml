@@ -11,38 +11,23 @@ permissions:
   contents: read
   id-token: write
 
+concurrency:
+  group: terraform-infrastructure
+  cancel-in-progress: false
+
 jobs:
 
-  # JOB 1: Terraform Plan
+  # JOB 1: Terraform Plan for all infrastructure
   terraform-plan:
     name: Terraform Plan
     runs-on: ubuntu-latest
 
-    defaults:
-      run:
-        working-directory: backend-bootstrap
-
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
-
-      # DEBUG: Inspect GitHub OIDC claims
-      - name: Debug OIDC Claims
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const token = await core.getIDToken('sts.amazonaws.com');
-            const payload = JSON.parse(
-              Buffer.from(token.split('.')[1], 'base64url').toString()
-            );
-
-            console.log("SUB:", payload.sub);
-            console.log("REF:", payload.ref);
-            console.log("REPOSITORY:", payload.repository);
-            console.log("ENVIRONMENT:", payload.environment);
 
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -53,32 +38,64 @@ jobs:
       - name: Verify AWS Identity
         run: aws sts get-caller-identity
 
-      - name: Terraform Init
-        run: terraform init
+      # S3 Backend Bootstrap
+      - name: Bootstrap - Terraform Init
+        working-directory: backend-bootstrap
+        run: terraform init -input=false
 
-      - name: Terraform Validate
+      - name: Bootstrap - Terraform Validate
+        working-directory: backend-bootstrap
         run: terraform validate
 
-      - name: Terraform Plan
-        run: terraform plan -out=tfplan
+      - name: Bootstrap - Terraform Plan
+        working-directory: backend-bootstrap
+        run: terraform plan -input=false -out=tfplan
 
-      - name: Upload Terraform Plan
+      # ECR Infrastructure
+      - name: ECR - Terraform Init
+        working-directory: infra
+        run: terraform init -input=false
+
+      - name: ECR - Terraform Validate
+        working-directory: infra
+        run: terraform validate
+
+      - name: ECR - Terraform Plan
+        working-directory: infra
+        run: terraform plan -input=false -out=tfplan
+
+      # EKS Infrastructure
+      - name: EKS - Terraform Init
+        working-directory: eks
+        run: terraform init -input=false
+
+      - name: EKS - Terraform Validate
+        working-directory: eks
+        run: terraform validate
+
+      - name: EKS - Terraform Plan
+        working-directory: eks
+        run: terraform plan -input=false -out=tfplan
+
+      # Upload all three saved plans
+      - name: Upload Terraform Plans
         uses: actions/upload-artifact@v4
         with:
-          name: terraform-plan
-          path: backend-bootstrap/tfplan
+          name: terraform-plans
+          path: |
+            backend-bootstrap/tfplan
+            infra/tfplan
+            eks/tfplan
           retention-days: 1
 
-  # JOB 2: Terraform Apply
+  # JOB 2: Manual Approval and Terraform Apply
   terraform-apply:
     name: Terraform Apply
     runs-on: ubuntu-latest
     needs: terraform-plan
-    environment: terraform-approval
 
-    defaults:
-      run:
-        working-directory: backend-bootstrap
+    environment:
+      name: terraform-approval
 
     steps:
       - name: Checkout Repository
@@ -86,21 +103,6 @@ jobs:
 
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
-
-      # DEBUG: Inspect GitHub OIDC claims
-      - name: Debug OIDC Claims
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const token = await core.getIDToken('sts.amazonaws.com');
-            const payload = JSON.parse(
-              Buffer.from(token.split('.')[1], 'base64url').toString()
-            );
-
-            console.log("SUB:", payload.sub);
-            console.log("REF:", payload.ref);
-            console.log("REPOSITORY:", payload.repository);
-            console.log("ENVIRONMENT:", payload.environment);
 
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v4
@@ -111,14 +113,35 @@ jobs:
       - name: Verify AWS Identity
         run: aws sts get-caller-identity
 
-      - name: Terraform Init
-        run: terraform init
+      # Initialize all three existing remote backends
+      - name: Bootstrap - Terraform Init
+        working-directory: backend-bootstrap
+        run: terraform init -input=false
 
-      - name: Download Terraform Plan
+      - name: ECR - Terraform Init
+        working-directory: infra
+        run: terraform init -input=false
+
+      - name: EKS - Terraform Init
+        working-directory: eks
+        run: terraform init -input=false
+
+      # Download saved plans
+      - name: Download Terraform Plans
         uses: actions/download-artifact@v4
         with:
-          name: terraform-plan
-          path: backend-bootstrap
+          name: terraform-plans
+          path: .
 
-      - name: Terraform Apply
-        run: terraform apply -auto-approve tfplan
+      # Apply only the saved plans
+      - name: Bootstrap - Terraform Apply
+        working-directory: backend-bootstrap
+        run: terraform apply -input=false -auto-approve tfplan
+
+      - name: ECR - Terraform Apply
+        working-directory: infra
+        run: terraform apply -input=false -auto-approve tfplan
+
+      - name: EKS - Terraform Apply
+        working-directory: eks
+        run: terraform apply -input=false -auto-approve tfplan
