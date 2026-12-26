@@ -1,3 +1,14 @@
+
+
+terraform {
+  backend "s3" {
+    bucket       = "eks-monitoring-terraform-state-310139746442"
+    key          = "infra/terraform.tfstate"
+    region       = "ap-south-1"
+    use_lockfile = true
+  }
+}
+
 resource "aws_ecr_repository" "app" {
   name                 = var.repository_name
   image_tag_mutability = "IMMUTABLE"
